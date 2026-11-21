@@ -164,7 +164,14 @@ def merge(chart_state, target):
 
     # Chart QA's history assumes v1 is the profile as generated; this portal
     # already has its own v1, so each imported batch becomes a new version here.
-    for v in sorted(chart_state.get("version_history", []), key=lambda x: x["version"]):
+    # The origin entry itself is not a batch: Chart QA writes a v1 "initial
+    # import" row with no flag_ids, which is the same event this portal already
+    # records as its own v1 "generated". Importing it would add a second,
+    # fabricated "fix" version to every patient, including ones with nothing
+    # else to migrate, so it is dropped rather than duplicated.
+    incoming_versions = [v for v in chart_state.get("version_history", [])
+                         if v.get("version", 1) > 1 or v.get("flag_ids")]
+    for v in sorted(incoming_versions, key=lambda x: x["version"]):
         target["version"] += 1
         target["versions"].append({
             "version": target["version"],
@@ -177,7 +184,7 @@ def merge(chart_state, target):
         })
 
     target["seq"] = seq
-    return target, remap
+    return target, remap, len(incoming_versions)
 
 
 def sql_str(s):
@@ -204,7 +211,7 @@ def main():
             except (json.JSONDecodeError, TypeError):
                 sys.exit(f"Could not parse existing state for {r.get('answer_id')!r}")
 
-    statements, summary, skipped = [], [], []
+    statements, summary, skipped, unchanged = [], [], [], []
     for row in chart_rows:
         pid = row.get("patient_id")
         n = numbers.get(pid)
@@ -221,7 +228,15 @@ def main():
         prior = existing.get(answer_id)
         target = prior["state"] if prior else empty_state()
         before = len(target.get("flags", []))
-        target, remap = merge(chart_state, target)
+        snapshot = json.dumps(target, sort_keys=True)
+        target, remap, versions_added = merge(chart_state, target)
+
+        if json.dumps(target, sort_keys=True) == snapshot:
+            # Nothing came across for this patient. Writing anyway would bump
+            # rev and overwrite updated_by/updated_at with migration values on
+            # a row a reviewer may have touched, for no change in content.
+            unchanged.append(f"{pid} -> {answer_id}")
+            continue
 
         body = json.dumps(target, ensure_ascii=False, separators=(",", ":"))
         who = row.get("updated_by") or "chart-qa-migration"
@@ -246,7 +261,7 @@ def main():
             "flags_before": before, "flags_after": len(target["flags"]),
             "binned": len(chart_state.get("bin", []) or []),
             "comments": sum(len(v) for v in (chart_state.get("comments") or {}).values()),
-            "versions_added": len(chart_state.get("version_history", []) or []),
+            "versions_added": versions_added,
             "renumbered": sum(1 for k, v in remap.items() if k != v),
             "mode": "merge" if prior else "insert",
         })
@@ -273,6 +288,8 @@ def main():
               + (f"  bin {s['binned']}" if s["binned"] else "")
               + (f"  comments {s['comments']}" if s["comments"] else "")
               + (f"  +{s['versions_added']} version(s)" if s["versions_added"] else ""))
+    if unchanged:
+        print(f"\n  nothing to migrate, left untouched: {', '.join(unchanged)}")
     if skipped:
         print(f"\n  skipped (no matching patient number): {', '.join(map(str, skipped))}")
 
